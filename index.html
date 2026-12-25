@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#163b2b">
+  <title>Murghi Counter</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #17231c;
+      background: #f3f6f2;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 16px;
+      padding-bottom: max(24px, env(safe-area-inset-bottom));
+    }
+
+    h1 { margin: 4px 0; font-size: 1.55rem; }
+    p { line-height: 1.45; }
+    .hint { margin: 0 0 14px; color: #526057; font-size: .94rem; }
+
+    .count-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 14px 0;
+      padding: 14px 16px;
+      border-radius: 16px;
+      background: #163b2b;
+      color: white;
+    }
+
+    .count-label { font-size: .9rem; opacity: .85; }
+    #count { font-size: 2.5rem; font-weight: 750; line-height: 1; }
+
+    .camera-wrap {
+      position: relative;
+      overflow: hidden;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      border-radius: 16px;
+      background: #17231c;
+      touch-action: none;
+    }
+
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    canvas { pointer-events: none; }
+
+    .settings, .actions {
+      display: grid;
+      gap: 12px;
+      margin-top: 14px;
+    }
+
+    .settings {
+      grid-template-columns: 1fr 1fr;
+      padding: 14px;
+      border-radius: 14px;
+      background: white;
+    }
+
+    label { display: grid; gap: 6px; font-size: .9rem; font-weight: 600; }
+    input, select, button {
+      min-height: 44px;
+      border: 1px solid #c7d1ca;
+      border-radius: 10px;
+      padding: 8px 10px;
+      font: inherit;
+      background: white;
+      color: inherit;
+    }
+
+    input[type="range"] { padding: 0; }
+    .actions { grid-template-columns: 1fr 1fr; }
+    button { border: 0; background: #1d6845; color: white; font-weight: 700; }
+    button.secondary { background: #e1e9e3; color: #17231c; }
+    button:disabled { opacity: .55; }
+    #status { min-height: 1.4em; margin: 12px 2px 0; color: #42534a; font-size: .9rem; }
+    .privacy { margin-top: 8px; color: #526057; font-size: .82rem; }
+
+    @media (max-width: 420px) {
+      body { padding: 12px; }
+      .settings { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <h1>Murghi Counter</h1>
+  <p class="hint">Phone ko stand par fix karein. Counting line ko raaste ke darmiyan rakhein.</p>
+
+  <section class="count-card" aria-live="polite">
+    <div>
+      <div class="count-label">Aaj ka count</div>
+      <div id="count">0</div>
+    </div>
+    <button id="undoButton" class="secondary" type="button" disabled>Undo 1</button>
+  </section>
+
+  <div class="camera-wrap">
+    <video id="video" autoplay muted playsinline></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div class="settings">
+    <label>
+      Line ki jagah
+      <input id="linePosition" type="range" min="20" max="80" value="50">
+    </label>
+    <label>
+      Bahar jane ki direction
+      <select id="direction">
+        <option value="top-down">Upar se neeche</option>
+        <option value="bottom-up">Neeche se upar</option>
+        <option value="left-right">Baen se daen</option>
+        <option value="right-left">Daen se baen</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="actions">
+    <button id="startButton" type="button">Camera shuru karein</button>
+    <button id="stopButton" class="secondary" type="button" disabled>Rokein</button>
+    <button id="addButton" class="secondary" type="button">+1 durustgi</button>
+    <button id="resetButton" class="secondary" type="button">Naya count</button>
+  </div>
+
+  <p id="status" role="status">Shuru karne ke liye camera button dabayein.</p>
+  <p class="privacy">Camera video isi phone/browser mein process hoti hai; video save ya upload nahi hoti. AI model internet se pehli baar load hota hai. Yeh prototype hai—final count verify karein.</p>
+
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
+  <script>
+    "use strict";
+
+    const video = document.querySelector("#video");
+    const canvas = document.querySelector("#overlay");
+    const context = canvas.getContext("2d");
+    const countElement = document.querySelector("#count");
+    const statusElement = document.querySelector("#status");
+    const startButton = document.querySelector("#startButton");
+    const stopButton = document.querySelector("#stopButton");
+    const undoButton = document.querySelector("#undoButton");
+    const linePosition = document.querySelector("#linePosition");
+    const direction = document.querySelector("#direction");
+
+    let model;
+    let stream;
+    let running = false;
+    let count = 0;
+    let nextTrackId = 1;
+    let tracks = [];
+    const trackLifetimeMs = 1400;
+    const matchDistance = 90;
+
+    function setCount(nextCount) {
+      count = Math.max(0, nextCount);
+      countElement.textContent = String(count);
+      undoButton.disabled = count === 0;
+    }
+
+    function lineCoordinate() {
+      const ratio = Number(linePosition.value) / 100;
+      return direction.value === "top-down" || direction.value === "bottom-up"
+        ? canvas.height * ratio
+        : canvas.width * ratio;
+    }
+
+    function signedDistance(point) {
+      const line = lineCoordinate();
+      if (direction.value === "top-down") return point.y - line;
+      if (direction.value === "bottom-up") return line - point.y;
+      if (direction.value === "left-right") return point.x - line;
+      return line - point.x;
+    }
+
+    function drawLine() {
+      if (!canvas.width || !canvas.height) return;
+      const vertical = direction.value === "left-right" || direction.value === "right-left";
+      const coordinate = lineCoordinate();
+      context.save();
+      context.strokeStyle = "#ffcf42";
+      context.lineWidth = Math.max(3, canvas.width / 180);
+      context.setLineDash([12, 8]);
+      context.beginPath();
+      if (vertical) {
+        context.moveTo(coordinate, 0);
+        context.lineTo(coordinate, canvas.height);
+      } else {
+        context.moveTo(0, coordinate);
+        context.lineTo(canvas.width, coordinate);
+      }
+      context.stroke();
+      context.restore();
+    }
+
+    function resizeCanvas() {
+      if (!video.videoWidth || !video.videoHeight) return;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+
+    function drawDetections(detections, now) {
+      resizeCanvas();
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      const birds = detections.filter(item => item.class === "bird" && item.score >= 0.45);
+      const freshTracks = tracks.filter(track => now - track.seenAt < trackLifetimeMs);
+      const usedTracks = new Set();
+      const currentTracks = [];
+
+      for (const bird of birds) {
+        const [x, y, width, height] = bird.bbox;
+        const point = { x: x + width / 2, y: y + height / 2 };
+        let closest = null;
+        let closestDistance = matchDistance;
+
+        for (const track of freshTracks) {
+          if (usedTracks.has(track.id)) continue;
+          const distance = Math.hypot(point.x - track.x, point.y - track.y);
+          if (distance < closestDistance) {
+            closest = track;
+            closestDistance = distance;
+          }
+        }
+
+        const track = closest || {
+          id: nextTrackId++,
+          x: point.x,
+          y: point.y,
+          side: signedDistance(point),
+          seenAt: now,
+          counted: false
+        };
+        if (closest) usedTracks.add(track.id);
+
+        const nextSide = signedDistance(point);
+        if (!track.counted && track.side < 0 && nextSide >= 0) {
+          setCount(count + 1);
+          track.counted = true;
+          statusElement.textContent = "Murgi count hui. Camera ko steady rakhein.";
+        }
+        track.x = point.x;
+        track.y = point.y;
+        track.side = nextSide;
+        track.seenAt = now;
+        currentTracks.push(track);
+
+        context.strokeStyle = "#3df28b";
+        context.lineWidth = Math.max(3, canvas.width / 220);
+        context.strokeRect(x, y, width, height);
+        context.fillStyle = "#3df28b";
+        context.font = `${Math.max(16, canvas.width / 35)}px system-ui`;
+        context.fillText(`${Math.round(bird.score * 100)}%`, x, Math.max(20, y - 6));
+      }
+
+      tracks = freshTracks.filter(track => !usedTracks.has(track.id)).concat(currentTracks);
+      drawLine();
+      return birds.length;
+    }
+
+    async function detectionLoop() {
+      if (!running) return;
+      try {
+        const detections = await model.detect(video);
+        if (!running) return;
+        const visibleBirds = drawDetections(detections, performance.now());
+        if (visibleBirds === 0) {
+          statusElement.textContent = "Camera chal raha hai. Bird detect hone ka intezar hai.";
+        }
+      } catch (error) {
+        stopCamera();
+        statusElement.textContent = `Detection error: ${error.message}`;
+        return;
+      }
+      if (running) window.setTimeout(detectionLoop, 180);
+    }
+
+    async function startCamera() {
+      startButton.disabled = true;
+      statusElement.textContent = "Camera permission aur AI model load ho raha hai...";
+      try {
+        if (!window.isSecureContext) {
+          throw new Error("Camera ke liye HTTPS website ya localhost zaroori hai.");
+        }
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("Is browser mein camera access available nahi.");
+        }
+        if (!model) {
+          if (!window.cocoSsd || !window.tf) throw new Error("AI model load nahi hua. Internet check karke page reload karein.");
+          model = await cocoSsd.load({ base: "lite_mobilenet_v2" });
+        }
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 640 }, height: { ideal: 480 } }
+        });
+        video.srcObject = stream;
+        await video.play();
+        resizeCanvas();
+        running = true;
+        tracks = [];
+        startButton.disabled = true;
+        stopButton.disabled = false;
+        statusElement.textContent = "Camera ready. Murghiyon ko line ki sahi direction mein guzarein.";
+        detectionLoop();
+      } catch (error) {
+        if (stream) {
+          stream.getTracks().forEach(track => track.stop());
+          stream = null;
+        }
+        startButton.disabled = false;
+        stopButton.disabled = true;
+        statusElement.textContent = `Shuru nahi ho saka: ${error.message}`;
+      }
+    }
+
+    function stopCamera() {
+      running = false;
+      if (stream) {
+        stream.getTracks().forEach(track => track.stop());
+        stream = null;
+      }
+      video.srcObject = null;
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      drawLine();
+      startButton.disabled = false;
+      stopButton.disabled = true;
+      statusElement.textContent = "Camera ruk gaya.";
+    }
+
+    startButton.addEventListener("click", startCamera);
+    stopButton.addEventListener("click", stopCamera);
+    undoButton.addEventListener("click", () => setCount(count - 1));
+    document.querySelector("#addButton").addEventListener("click", () => setCount(count + 1));
+    document.querySelector("#resetButton").addEventListener("click", () => {
+      setCount(0);
+      tracks = [];
+      statusElement.textContent = "Count reset ho gaya.";
+    });
+    linePosition.addEventListener("input", () => {
+      if (!running) {
+        resizeCanvas();
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        drawLine();
+      }
+    });
+    direction.addEventListener("change", () => {
+      tracks = [];
+      if (!running) {
+        resizeCanvas();
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        drawLine();
+      }
+    });
+    video.addEventListener("loadedmetadata", resizeCanvas);
+  </script>
+</body>
+</html>
