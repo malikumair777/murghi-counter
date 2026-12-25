@@ -14,6 +14,7 @@
     }
 
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
 
     body {
       max-width: 720px;
@@ -100,12 +101,21 @@
   </style>
 </head>
 <body>
-  <h1>Murghi Counter</h1>
-  <p class="hint">Phone ko stand par fix karein. Counting line ko raaste ke darmiyan rakhein.</p>
+  <h1>Farm & Assembly Counter</h1>
+  <p class="hint">Camera video phone/browser mein process hoti hai. Kisi shakhs ki pehchan nahi ki jati.</p>
+
+  <label>
+    Counting mode
+    <select id="mode">
+      <option value="poultry">Murghi gate count</option>
+      <option value="student-gate">Student gate count</option>
+      <option value="assembly">Assembly photo estimate</option>
+    </select>
+  </label>
 
   <section class="count-card" aria-live="polite">
     <div>
-      <div class="count-label">Aaj ka count</div>
+      <div id="countLabel" class="count-label">Aaj nikli murghiyan</div>
       <div id="count">0</div>
     </div>
     <button id="undoButton" class="secondary" type="button" disabled>Undo 1</button>
@@ -135,12 +145,14 @@
   <div class="actions">
     <button id="startButton" type="button">Camera shuru karein</button>
     <button id="stopButton" class="secondary" type="button" disabled>Rokein</button>
+    <button id="estimateButton" type="button" hidden disabled>Assembly ka estimate</button>
     <button id="addButton" class="secondary" type="button">+1 durustgi</button>
     <button id="resetButton" class="secondary" type="button">Naya count</button>
   </div>
 
   <p id="status" role="status">Shuru karne ke liye camera button dabayein.</p>
-  <p class="privacy">Camera video isi phone/browser mein process hoti hai; video save ya upload nahi hoti. AI model internet se pehli baar load hota hai. Yeh prototype hai—final count verify karein.</p>
+  <p id="modeNote" class="privacy">Phone ko stand par fix karein aur raaste ko poora frame mein rakhein.</p>
+  <p class="privacy">Camera video isi phone/browser mein process hoti hai; video save ya upload nahi hoti. AI model internet se pehli baar load hota hai. Yeh prototype hai—official count ke liye insani tally se verify karein.</p>
 
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
@@ -151,12 +163,17 @@
     const canvas = document.querySelector("#overlay");
     const context = canvas.getContext("2d");
     const countElement = document.querySelector("#count");
+    const countLabel = document.querySelector("#countLabel");
     const statusElement = document.querySelector("#status");
     const startButton = document.querySelector("#startButton");
     const stopButton = document.querySelector("#stopButton");
+    const estimateButton = document.querySelector("#estimateButton");
     const undoButton = document.querySelector("#undoButton");
     const linePosition = document.querySelector("#linePosition");
     const direction = document.querySelector("#direction");
+    const mode = document.querySelector("#mode");
+    const modeNote = document.querySelector("#modeNote");
+    const lineSettings = document.querySelector(".settings");
 
     let model;
     let stream;
@@ -171,6 +188,34 @@
       count = Math.max(0, nextCount);
       countElement.textContent = String(count);
       undoButton.disabled = count === 0;
+    }
+
+    function isAssemblyMode() {
+      return mode.value === "assembly";
+    }
+
+    function targetClass() {
+      return mode.value === "poultry" ? "bird" : "person";
+    }
+
+    function updateModeUI() {
+      const assembly = isAssemblyMode();
+      const studentMode = mode.value !== "poultry";
+      countLabel.textContent = assembly
+        ? "Photo mein detected people"
+        : studentMode ? "Students crossing outward" : "Aaj nikli murghiyan";
+      lineSettings.hidden = assembly;
+      estimateButton.hidden = !assembly;
+      modeNote.textContent = assembly
+        ? "Assembly camera ko unchi, stable jagah par rakhein. Yeh rough estimate hai; bheer mein AI log miss kar sakta hai."
+        : studentMode
+          ? "Gate ko poora frame mein rakhein. Chehron ki pehchan nahi hoti; sirf person crossing count hota hai."
+          : "Phone ko stand par fix karein aur raaste ko poora frame mein rakhein.";
+      statusElement.textContent = assembly
+        ? "Assembly ki tasveer lene ke liye camera shuru karein."
+        : "Shuru karne ke liye camera button dabayein.";
+      setCount(0);
+      tracks = [];
     }
 
     function lineCoordinate() {
@@ -217,13 +262,13 @@
     function drawDetections(detections, now) {
       resizeCanvas();
       context.clearRect(0, 0, canvas.width, canvas.height);
-      const birds = detections.filter(item => item.class === "bird" && item.score >= 0.45);
+      const targets = detections.filter(item => item.class === targetClass() && item.score >= 0.45);
       const freshTracks = tracks.filter(track => now - track.seenAt < trackLifetimeMs);
       const usedTracks = new Set();
       const currentTracks = [];
 
-      for (const bird of birds) {
-        const [x, y, width, height] = bird.bbox;
+      for (const target of targets) {
+        const [x, y, width, height] = target.bbox;
         const point = { x: x + width / 2, y: y + height / 2 };
         let closest = null;
         let closestDistance = matchDistance;
@@ -264,19 +309,19 @@
         context.strokeRect(x, y, width, height);
         context.fillStyle = "#3df28b";
         context.font = `${Math.max(16, canvas.width / 35)}px system-ui`;
-        context.fillText(`${Math.round(bird.score * 100)}%`, x, Math.max(20, y - 6));
+        context.fillText(`${Math.round(target.score * 100)}%`, x, Math.max(20, y - 6));
       }
 
       tracks = freshTracks.filter(track => !usedTracks.has(track.id)).concat(currentTracks);
-      drawLine();
-      return birds.length;
+      if (!isAssemblyMode()) drawLine();
+      return targets.length;
     }
 
     async function detectionLoop() {
       if (!running) return;
       try {
         const detections = await model.detect(video);
-        if (!running) return;
+        if (!running || isAssemblyMode()) return;
         const visibleBirds = drawDetections(detections, performance.now());
         if (visibleBirds === 0) {
           statusElement.textContent = "Camera chal raha hai. Bird detect hone ka intezar hai.";
@@ -314,8 +359,15 @@
         tracks = [];
         startButton.disabled = true;
         stopButton.disabled = false;
-        statusElement.textContent = "Camera ready. Murghiyon ko line ki sahi direction mein guzarein.";
-        detectionLoop();
+        if (isAssemblyMode()) {
+          estimateButton.disabled = false;
+          statusElement.textContent = "Camera ready. Assembly frame set karke estimate button dabayein.";
+        } else {
+          statusElement.textContent = mode.value === "poultry"
+            ? "Camera ready. Murghiyon ko line ki sahi direction mein guzarein."
+            : "Camera ready. Students ko line ki sahi direction mein guzarein.";
+          detectionLoop();
+        }
       } catch (error) {
         if (stream) {
           stream.getTracks().forEach(track => track.stop());
@@ -335,20 +387,52 @@
       }
       video.srcObject = null;
       context.clearRect(0, 0, canvas.width, canvas.height);
-      drawLine();
+      if (!isAssemblyMode()) drawLine();
       startButton.disabled = false;
       stopButton.disabled = true;
+      estimateButton.disabled = true;
       statusElement.textContent = "Camera ruk gaya.";
+    }
+
+    async function estimateAssembly() {
+      if (!running || !isAssemblyMode()) return;
+      estimateButton.disabled = true;
+      statusElement.textContent = "Frame analyze ho raha hai...";
+      try {
+        const detections = await model.detect(video, 500, 0.25);
+        const people = detections.filter(item => item.class === "person");
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        for (const person of people) {
+          const [x, y, width, height] = person.bbox;
+          context.strokeStyle = "#3df28b";
+          context.lineWidth = Math.max(2, canvas.width / 280);
+          context.strokeRect(x, y, width, height);
+        }
+        setCount(people.length);
+        statusElement.textContent = people.length === 500
+          ? "Kam az kam 500 detections mile; model ki limit lag gayi. Is estimate par bharosa na karein."
+          : `${people.length} person detections mile. Bheer mein asal tadaad is se zyada ho sakti hai.`;
+      } catch (error) {
+        statusElement.textContent = `Estimate nahi ban saka: ${error.message}`;
+      } finally {
+        estimateButton.disabled = !running;
+      }
     }
 
     startButton.addEventListener("click", startCamera);
     stopButton.addEventListener("click", stopCamera);
+    estimateButton.addEventListener("click", estimateAssembly);
     undoButton.addEventListener("click", () => setCount(count - 1));
     document.querySelector("#addButton").addEventListener("click", () => setCount(count + 1));
     document.querySelector("#resetButton").addEventListener("click", () => {
       setCount(0);
       tracks = [];
       statusElement.textContent = "Count reset ho gaya.";
+    });
+    mode.addEventListener("change", () => {
+      if (running) stopCamera();
+      updateModeUI();
+      context.clearRect(0, 0, canvas.width, canvas.height);
     });
     linePosition.addEventListener("input", () => {
       if (!running) {
@@ -366,6 +450,7 @@
       }
     });
     video.addEventListener("loadedmetadata", resizeCanvas);
+    updateModeUI();
   </script>
 </body>
 </html>
